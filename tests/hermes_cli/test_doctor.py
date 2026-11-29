@@ -1661,3 +1661,20 @@ def test_profile_alias_status_follows_the_wrapper_the_profile_really_has(monkeyp
     assert "no alias" in status["ops"]  # a foreign ops.bat is not ops's alias
     old = next(p for p in profiles.list_profiles() if p.name == "old")
     assert old.alias_path == tmp_path / ".local" / "bin" / "old"  # never the foreign old.bat (uninstall unlinks it)
+
+
+def test_run_doctor_ack_restores_ignore_user_config(monkeypatch, tmp_path):
+    """``doctor --ack`` must leave HERMES_IGNORE_USER_CONFIG as it found it: doctor runs
+    in-process (the console session continues), so post-doctor callers see the real value."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_IGNORE_USER_CONFIG", raising=False)
+    seen = {}
+
+    def fake_ack(target):
+        seen["during"] = os.environ.get("HERMES_IGNORE_USER_CONFIG")
+        return 0
+
+    monkeypatch.setattr(doctor_mod, "_ack_advisory", fake_ack)
+    doctor_mod.run_doctor(Namespace(fix=False, ack="x"))
+    assert seen["during"] == "1"  # the ack ran under the diagnostic suppression
+    assert "HERMES_IGNORE_USER_CONFIG" not in os.environ  # restored before the return

@@ -173,6 +173,15 @@ def _print_summary(should_fix: bool, total: Finding) -> None:
     print()
 
 
+def _restore_ignore_user_config_env(previous):
+    """Put HERMES_IGNORE_USER_CONFIG back after the diagnostic suppression: doctor runs
+    in-process, so callers after it must see the environment they had, not ours."""
+    if previous is None:
+        os.environ.pop("HERMES_IGNORE_USER_CONFIG", None)
+    else:
+        os.environ["HERMES_IGNORE_USER_CONFIG"] = previous
+
+
 def run_doctor(args):
     """Run diagnostic checks."""
     should_fix = getattr(args, 'fix', False)
@@ -184,7 +193,9 @@ def run_doctor(args):
     _old_ignore_user_config = os.environ.get("HERMES_IGNORE_USER_CONFIG")
     os.environ["HERMES_IGNORE_USER_CONFIG"] = "1"
     if getattr(args, 'ack', None):
-        return _ack_advisory(args.ack)
+        ack_ret = _ack_advisory(args.ack)
+        _restore_ignore_user_config_env(_old_ignore_user_config)
+        return ack_ret
     print()
     for line in ("┌─────────────────────────────────────────────────────────┐",
                  "│                 🩺 Hermes Doctor                        │",
@@ -201,11 +212,8 @@ def run_doctor(args):
         with warn_on_error(""):
             from hermes_cli.doctor_live import maybe_run_live_checks
             maybe_run_live_checks(args, total.manual_issues)
-    # Restore the env var so subprocess checks (e.g. cronjob tool) inherit the real value,
-    # not the diagnostic suppression. A spawned boot-gate must refuse a broken config.
-    if _old_ignore_user_config is None:
-        os.environ.pop("HERMES_IGNORE_USER_CONFIG", None)
-    else:
-        os.environ["HERMES_IGNORE_USER_CONFIG"] = _old_ignore_user_config
+    # Restore for calls after doctor returns (the console engine keeps the session alive);
+    # in-loop subprocess checks already ran under the suppression and read no config.
+    _restore_ignore_user_config_env(_old_ignore_user_config)
     _print_summary(should_fix, total)
     return int(bool(total.issues or total.manual_issues))
