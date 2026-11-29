@@ -1061,10 +1061,11 @@ function PluginRowCard(props: PluginRowCardProps) {
   const busy = rowBusy === row.name;
   const [confirmRemove, setConfirmRemove] = useState(false);
 
+  const DANGER = new Set(["disabled", "in both lists"]);
   const badgeTone =
     row.runtime_status === "enabled"
       ? "success"
-      : row.runtime_status === "disabled"
+      : DANGER.has(row.runtime_status)
         ? "destructive"
         : "outline";
 

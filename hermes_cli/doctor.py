@@ -178,6 +178,11 @@ def run_doctor(args):
     should_fix = getattr(args, 'fix', False)
     # Doctor runs from the interactive CLI, so CLI-gated tool checks (e.g. cronjob) see the same context.
     os.environ.setdefault("HERMES_INTERACTIVE", "1")
+    # Doctor must be able to diagnose a contradictory config file: the load-path refusal
+    # (#131980 dual-listed plugin) would kill its config-reading checks before they report.
+    # Reads stay alive like --ignore-user-config; the dual-list check below fails the run.
+    _old_ignore_user_config = os.environ.get("HERMES_IGNORE_USER_CONFIG")
+    os.environ["HERMES_IGNORE_USER_CONFIG"] = "1"
     if getattr(args, 'ack', None):
         return _ack_advisory(args.ack)
     print()
@@ -196,5 +201,11 @@ def run_doctor(args):
         with warn_on_error(""):
             from hermes_cli.doctor_live import maybe_run_live_checks
             maybe_run_live_checks(args, total.manual_issues)
+    # Restore the env var so subprocess checks (e.g. cronjob tool) inherit the real value,
+    # not the diagnostic suppression. A spawned boot-gate must refuse a broken config.
+    if _old_ignore_user_config is None:
+        os.environ.pop("HERMES_IGNORE_USER_CONFIG", None)
+    else:
+        os.environ["HERMES_IGNORE_USER_CONFIG"] = _old_ignore_user_config
     _print_summary(should_fix, total)
     return int(bool(total.issues or total.manual_issues))

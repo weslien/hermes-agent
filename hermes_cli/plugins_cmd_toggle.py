@@ -137,7 +137,11 @@ def _persist_plugin_selection(plugin_keys, chosen, disabled, initial, *, expecte
         return [], []
     if expected_config is None:
         expected_config = _pc()._plugin_selection_version()
-    new_enabled, new_disabled = set(_pc()._get_enabled_set()), set(disabled)
+    from pm.plugins_state import read_home_selection
+    raw = read_home_selection(_pc().get_hermes_home()) or {}
+    plugins_cfg = raw.get("plugins") or {}
+    new_enabled = set(plugins_cfg.get("enabled") or ())
+    new_disabled = set(plugins_cfg.get("disabled") or ())
     entries = _pc()._discover_all_plugins()
     for key in turned_on:  # the kill list, judged as `plugins enable` and the dashboard toggle judge it
         _pc()._refuse_recalled_entry(next((entry for entry in entries if entry[5] == key), None))

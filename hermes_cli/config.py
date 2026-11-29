@@ -435,33 +435,19 @@ def require_parseable_user_config(*, ignore_user_config: bool = False) -> None:
     the file; a one-shot run has no such chance, and defaults there could silently pick a hosted
     provider and spend against ``.env`` credentials. Missing/empty files stay valid first-run
     states; ``--ignore-user-config`` / HERMES_IGNORE_USER_CONFIG=1 remain authoritative."""
-    if ignore_user_config or os.environ.get("HERMES_IGNORE_USER_CONFIG") == "1":
-        return
+    import hermes_cli.config_value_checks as _cvc
+    return _cvc.require_parseable_user_config(ignore_user_config=ignore_user_config)
 
-    config_path = get_config_path()
-    try:
-        data = read_config_doc(config_path)
-    except FileNotFoundError:
-        return
-    except Exception as exc:
-        parse_error = exc
-    else:
-        if data is None or isinstance(data, dict):
-            return
-        parse_error = TypeError(f"top-level YAML value must be a mapping, got {type(data).__name__}")
 
-    from hermes_cli.config_backups import backup_config
-    backup_path = backup_config(config_path, "corrupt")
-    where = _yaml_error_location(parse_error)
-    message = (
-        f"Hermes stopped because your settings file ({config_path}) has a formatting error"
-        f"{f' at {where}' if where else ''}. Fix it with `hermes config edit` and check with "
-        "`hermes config check`, or add --ignore-user-config to run once with default settings.")
-    if backup_path is not None:
-        message += f" A copy of the broken file is at {backup_path}."
-    message += f" Details: {_yaml_error_details(parse_error)}"
-    logger.error(message)
-    raise InvalidUserConfigError(message) from parse_error
+def _reject_contradictory_membership_lists(user_config: dict[str, Any]) -> None:
+    """Every config read refuses a name in both an enabled and a disabled list (#131980 follow-up):
+    membership is exclusive, nothing wins. Boot surfaces print the friendly message via
+    ``require_parseable_user_config``; direct ``load_config()``/``load_config_readonly()`` callers
+    get this raise. ``--ignore-user-config`` / HERMES_IGNORE_USER_CONFIG=1 keep the rescue path
+    usable, and the discovery getters keep reading the raw file so the loader's ERROR backstop
+    still has the conflict to report."""
+    import hermes_cli.config_value_checks as _cvc
+    return _cvc._reject_contradictory_membership_lists(user_config)
 
 
 def get_env_path() -> Path:
@@ -1056,7 +1042,7 @@ def validate_config_structure(config: Optional[dict[str, Any]] = None) -> list[C
             return [config_load_issue(exc)]
 
     from hermes_cli.config_value_checks import (
-        _validate_quoted_containers, _validate_timezone, _validate_voice)
+        _validate_exclusive_membership, _validate_quoted_containers, _validate_timezone, _validate_voice)
     issues: list[ConfigIssue] = []
     _validate_voice(config, issues)
     _validate_timezone(config, issues)
@@ -1086,6 +1072,7 @@ def validate_config_structure(config: Optional[dict[str, Any]] = None) -> list[C
                    f"Move '{key}' under the appropriate section")
 
     _validate_quoted_containers(config, issues)
+    _validate_exclusive_membership(config, issues)
     return issues
 
 
@@ -2150,11 +2137,16 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
                 config = _deep_merge(config, user_config)
                 from hermes_cli.moa_config import apply_user_moa_presets
                 apply_user_moa_presets(config, user_config)
+                _reject_contradictory_membership_lists(user_config)
                 # A copy of the file that just parsed is what a FRESH process falls back to when the
                 # next edit breaks the YAML (see _last_known_good_fallback). backup_config() skips
                 # byte-identical repeats and keeps a bounded count, so steady-state loads cost one stat.
                 from hermes_cli.config_backups import backup_config
                 backup_config(config_path, "good")
+            except InvalidUserConfigError:
+                # Contradictory enabled/disabled lists are a validation refusal, not a read
+                # failure: never stand last-known-good or defaults in their place (#131980).
+                raise
             except Exception as e:
                 lkg_copy = _last_known_good_fallback(config_path, path_key, cache_sig, e)
                 if lkg_copy is not None:
