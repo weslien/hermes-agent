@@ -332,8 +332,19 @@ def _memory_provider_status(row: dict[str, Any], setup: dict[str, Any], configur
     return "ready" if row["available"] else "unavailable"
 
 
+def _current_memory_section() -> Any:
+    """The ``memory`` config section, or None when the user config is refused (e.g. a
+    dual-listed plugin), so diagnostic surfaces keep rendering the refusal instead
+    of failing on it."""
+    from hermes_cli.config import InvalidUserConfigError, load_config
+
+    try:
+        return load_config().get("memory")
+    except InvalidUserConfigError:
+        return None
+
+
 def _discover_memory_provider_statuses() -> list[dict[str, Any]]:
-    from hermes_cli.config import load_config
     discovered: dict[str, dict[str, Any]] = {}
     try:
         from plugins.memory import discover_memory_providers
@@ -348,7 +359,7 @@ def _discover_memory_provider_statuses() -> list[dict[str, Any]]:
     except Exception:
         _log.exception("discover_memory_providers failed")
 
-    mem = load_config().get("memory")
+    mem = _current_memory_section()
     active = _normalize_memory_provider_name(mem.get("provider")) if isinstance(mem, dict) else ""
     if active and active not in discovered:
         discovered[active] = {

@@ -7,8 +7,6 @@ from hermes_cli.config_issues import ConfigIssue, _issue
 
 import logging
 import os
-from pathlib import Path
-from typing import Optional
 
 logger = logging.getLogger(__name__)
 

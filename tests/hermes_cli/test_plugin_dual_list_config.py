@@ -184,13 +184,37 @@ def test_plugins_list_row_emits_in_both_lists_via_real_getters(dual_list_home, m
     """``plugins list`` must show 'in both lists' for a plugin on both sides of a refused config."""
     import argparse
     from hermes_cli.plugins_cmd import cmd_list
-    from hermes_cli.plugins_cmd_listing import _entry_status
 
     # Monkeypatch discovery to return a single row that matches the dual-listed name.
     monkeypatch.setattr("hermes_cli.plugins_cmd._discover_all_plugins", lambda: [
         ("mnemosyne", "1.0", "test", "bundled", None, "mnemosyne"),
     ])
-    args = argparse.Namespace(enabled=False, user=False, no_bundled=False, plain=True, json=False)
+    args = argparse.Namespace(
+        enabled=False, user=False, no_bundled=False, plain=True, json=False)
     cmd_list(args)
     out = capsys.readouterr().out
     assert "in both lists" in out
+
+
+def test_plugins_hub_survives_refused_config_with_installed_user_plugin(dual_list_home) -> None:
+    """The dashboard plugins hub must render a refused config truthfully instead of 500ing:
+    the installed dual-listed plugin keeps its 'in both lists' row, no config read raises."""
+    from hermes_cli.config import _LOAD_CONFIG_CACHE
+    from hermes_cli.web_server_dashboard import _merged_plugins_hub
+
+    plugin_dir = dual_list_home / "plugins" / "mnemosyne"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "plugin.yaml").write_text(
+        "name: mnemosyne\nversion: '1.0'\ndescription: probe\n", encoding="utf-8")
+    (plugin_dir / "__init__.py").write_text("def register(ctx):\n    pass\n", encoding="utf-8")
+
+    _LOAD_CONFIG_CACHE.clear()
+    hub = _merged_plugins_hub(force_refresh=True)
+    assert isinstance(hub, dict)
+    row = next(r for r in hub["plugins"] if r["name"] == "mnemosyne")
+    assert row["runtime_status"] == "in both lists"
+    # A refused config means we cannot claim any configured provider:
+    # the refusal must not synthesize a phantom "Configured provider was not found." row.
+    assert all(
+        p["description"] != "Configured provider was not found."
+        for p in hub["providers"]["memory_options"])
