@@ -625,7 +625,10 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             return False
         for lookup_key, manifest in {manifest_key(m): m for m in self._collect_directory_manifests()}.items():
             names = {lookup_key, manifest.name}
-            if not manifest.portable or names & disabled or not names & enabled:
+            if not manifest.portable or not names & enabled:
+                continue
+            # Both-listed is a validation conflict (nothing wins), not disable-wins.
+            if names & disabled:
                 continue
             try:  # lazy: this is a startup probe, keep agent_plugins unimported unless needed
                 from hermes_cli.agent_plugins import _discover_mcp

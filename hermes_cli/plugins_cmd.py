@@ -490,8 +490,43 @@ def _unknown_plugin_message(name: str, *, downloaded_only: bool = False) -> str:
 
 
 # ``plugins.disabled`` is an explicit deny-list that wins over the ``plugins.enabled`` allow-list.
-_get_disabled_set = functools.partial(_config_name_set, "plugins", "disabled")
-_get_enabled_set = functools.partial(_config_name_set, "plugins", "enabled")
+def _get_disabled_set() -> set:
+    """Read ``plugins.disabled`` — raw-file fallback on a refused merged config so the lists
+    stay visible while the loader's ERROR backstop still reports the conflict (#131980)."""
+    from hermes_cli.config import InvalidUserConfigError
+    try:
+        from hermes_cli.config import load_config
+        disabled = cfg_get(load_config(), "plugins", "disabled", default=[])
+        return set(disabled) if isinstance(disabled, list) else set()
+    except InvalidUserConfigError:
+        pass
+    except Exception:  # health: allow BLE001 -- any non-refusal read failure means raw fallback is also broken
+        return set()
+    try:
+        from hermes_cli.config import read_raw_config_readonly
+        disabled = cfg_get(read_raw_config_readonly() or {}, "plugins", "disabled", default=[])
+        return set(disabled) if isinstance(disabled, list) else set()
+    except Exception:  # health: allow BLE001 -- raw-file fallback: any read failure yields safe empty set
+        return set()
+
+
+def _get_enabled_set() -> set:
+    """Read ``plugins.enabled`` — same raw fallback as ``_get_disabled_set``."""
+    from hermes_cli.config import InvalidUserConfigError
+    try:
+        from hermes_cli.config import load_config
+        enabled = cfg_get(load_config(), "plugins", "enabled")
+        return set(enabled) if isinstance(enabled, list) else set()
+    except InvalidUserConfigError:
+        pass
+    except Exception:  # health: allow BLE001 -- any non-refusal read failure means raw fallback is also broken
+        return set()
+    try:
+        from hermes_cli.config import read_raw_config_readonly
+        enabled = cfg_get(read_raw_config_readonly() or {}, "plugins", "enabled")
+        return set(enabled) if isinstance(enabled, list) else set()
+    except Exception:  # health: allow BLE001 -- raw-file fallback: any read failure yields safe empty set
+        return set()
 
 
 def _save_enabled_set(enabled: set) -> None:

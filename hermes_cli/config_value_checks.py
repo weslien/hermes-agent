@@ -5,6 +5,86 @@ from typing import Any
 
 from hermes_cli.config_issues import ConfigIssue, _issue
 
+import logging
+import os
+from pathlib import Path
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+
+def require_parseable_user_config(*, ignore_user_config: bool = False) -> None:
+    """Reject an existing invalid config before a non-interactive agent run.
+    Interactive surfaces keep ``load_config()``'s recovery behavior so the operator can repair
+    the file; a one-shot run has no such chance, and defaults there could silently pick a hosted
+    provider and spend against ``.env`` credentials. Missing/empty files stay valid first-run
+    states; ``--ignore-user-config`` / HERMES_IGNORE_USER_CONFIG=1 remain authoritative."""
+    if ignore_user_config or os.environ.get("HERMES_IGNORE_USER_CONFIG") == "1":
+        return
+
+    from hermes_cli.config import get_config_path, InvalidUserConfigError, read_config_doc
+    config_path = get_config_path()
+    try:
+        data = read_config_doc(config_path)
+    except FileNotFoundError:
+        return
+    except Exception as exc:  # health: allow BLE001 -- read_config_doc can raise OSError, YAMLError, or ValueError; any read failure at this gate is treated as a parse error below
+        parse_error = exc
+    else:
+        if data is None or isinstance(data, dict):
+            # Every exclusive-membership section fails the run, so a pair key added to the
+            # mapping is gated here automatically — load_config() refuses the same raw state
+            # for every direct read too (see _reject_contradictory_membership_lists).
+            # shortcut: hard gates judge the raw user file; `plugins validate` catches the
+            # refusal in its report and also scans the merged config, so a managed pin vs a
+            # user entry reaches it only; revisit when managed pair-key pins exist.
+            findings = exclusive_membership_findings(data) if isinstance(data, dict) else []
+            if findings:
+                # Membership in enabled/disabled lists is exclusive: the run refuses, it
+                # never silently prefers one side (#131980 follow-up).
+                message = (
+                    f"Hermes stopped because your settings file ({config_path}) is contradictory: "
+                    + "; ".join(findings)
+                    + ". Fix it with `hermes config edit`, or add --ignore-user-config to run "
+                    "once without this check.")
+                logger.error(message)
+                raise InvalidUserConfigError(message)
+            return
+        parse_error = TypeError(f"top-level YAML value must be a mapping, got {type(data).__name__}")
+
+    from hermes_cli.config_backups import backup_config
+    from hermes_cli.config_read_errors import _yaml_error_location, _yaml_error_details
+    backup_path = backup_config(config_path, "corrupt")
+    where = _yaml_error_location(parse_error)
+    message = (
+        f"Hermes stopped because your settings file ({config_path}) has a formatting error"
+        f"{f' at {where}' if where else ''}. Fix it with `hermes config edit` and check with "
+        "`hermes config check`, or add --ignore-user-config to run once with default settings.")
+    if backup_path is not None:
+        message += f" A copy of the broken file is at {backup_path}."
+    message += f" Details: {_yaml_error_details(parse_error)}"
+    logger.error(message)
+    raise InvalidUserConfigError(message) from parse_error
+
+
+def _reject_contradictory_membership_lists(user_config: dict[str, Any]) -> None:
+    """Every config read refuses a name in both an enabled and a disabled list (#131980 follow-up):
+    membership is exclusive, nothing wins. Boot surfaces print the friendly message via
+    ``require_parseable_user_config``; direct ``load_config()``/``load_config_readonly()`` callers
+    get this raise. ``--ignore-user-config`` / HERMES_IGNORE_USER_CONFIG=1 keep the rescue path
+    usable, and the discovery getters keep reading the raw file so the loader's ERROR backstop
+    still has the conflict to report."""
+    if os.environ.get("HERMES_IGNORE_USER_CONFIG") == "1":
+        return
+    findings = exclusive_membership_findings(user_config)
+    if findings:
+        message = "; ".join(findings)
+        logger.error(message)
+        from hermes_cli.config import InvalidUserConfigError
+        raise InvalidUserConfigError(message)
+
+
+
 
 def _validate_voice(config: dict[str, Any], issues: list[ConfigIssue]) -> None:
     voice_cfg = config.get("voice")

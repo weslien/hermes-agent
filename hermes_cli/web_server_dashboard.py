@@ -897,7 +897,7 @@ def _merged_plugins_hub(force_refresh: bool = False) -> dict[str, Any]:
     """
     from hermes_cli.web_server_memory import _discover_memory_provider_statuses, _normalize_memory_provider_name
     from hermes_cli.web_server import _get_dashboard_plugins
-    from hermes_cli.config import get_hermes_home, load_config
+    from hermes_cli.config import InvalidUserConfigError, get_hermes_home, load_config
     from hermes_constants import hermes_home_key
 
     cache_key = hermes_home_key(get_hermes_home())
@@ -927,7 +927,10 @@ def _merged_plugins_hub(force_refresh: bool = False) -> dict[str, Any]:
     dash_by_name = {str(p["name"]): p for p in dashboard_list}
     disabled_set = _get_disabled_set()
     enabled_set = _get_enabled_set()
-    hidden_plugins: list = cfg_get(load_config(), "dashboard", "hidden_plugins", default=[]) or []
+    try:
+        hidden_plugins: list = cfg_get(load_config(), "dashboard", "hidden_plugins", default=[]) or []
+    except InvalidUserConfigError:
+        hidden_plugins = []
     plugins_root_resolved = (get_hermes_home() / "plugins").resolve()
     rows: list[dict[str, Any]] = []
 

@@ -129,3 +129,68 @@ def test_warm_cache_revalidates_after_edit_to_dual_listing(tmp_path, monkeypatch
     _write_config(home, {"enabled": ["mnemosyne"], "disabled": ["mnemosyne"]})
     with pytest.raises(InvalidUserConfigError, match="mnemosyne"):
         load_config()
+
+
+
+class TestPluginListOverlap:
+    """A plugin cannot appear in both plugins.enabled and plugins.disabled."""
+
+    def test_load_config_raises_on_dual_listing(self, tmp_path, monkeypatch):
+        """The config load path raises rather than warning when a plugin is dual-listed."""
+        home = tmp_path / "home"
+        home.mkdir()
+        (home / "config.yaml").write_text(
+            "plugins:\n  enabled: [mnemosyne]\n  disabled: [mnemosyne]\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        from hermes_cli.config import _LOAD_CONFIG_CACHE, InvalidUserConfigError, load_config
+        _LOAD_CONFIG_CACHE.clear()
+        with pytest.raises(InvalidUserConfigError, match="mnemosyne"):
+            load_config()
+
+
+def test_picker_save_preserves_unrelated_entries_on_dual_listed_config(tmp_path, monkeypatch) -> None:
+    """A dual-listed config must not lose unrelated list entries during a picker flip.
+    Regression for the _persist_plugin_selection base-list clobber (#review-finding-1)."""
+    from hermes_cli.plugins_cmd_toggle import _persist_plugin_selection
+    home = tmp_path / "picker-home"
+    _write_config(home, {"enabled": ["mnemosyne", "demo-a"], "disabled": ["mnemosyne", "basic"]})
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    captured = {}
+    monkeypatch.setattr("hermes_cli.plugins_cmd._admit_and_save_plugin_sets",
+                        lambda e, d, **_: captured.update({"enabled": e, "disabled": d}))
+    # mnemosyne is ticked (index 0), demo-a is not (index 1), basic is not shown (index 2).
+    # A flip that turns mnemosyne off: initial chosen={0}, new chosen={}.
+    _persist_plugin_selection(["mnemosyne", "demo-a", "basic"], set(), {"mnemosyne", "basic"}, {0})
+    # demo-a and basic must survive in the candidate sets passed to admission.
+    assert "demo-a" in captured["enabled"]
+    assert "basic" in captured["disabled"]
+
+
+def test_get_plugin_sets_fallback_to_raw_config_on_dual_listing(dual_list_home) -> None:
+    """When load_config() refuses a dual-listed config, the listing getters read the raw file
+    so the conflict surfaces as 'in both lists' instead of 'not enabled'."""
+    from hermes_cli.plugins_cmd import _get_enabled_set, _get_disabled_set, _plugin_status
+
+    enabled = _get_enabled_set()
+    disabled = _get_disabled_set()
+    assert "mnemosyne" in enabled
+    assert "mnemosyne" in disabled
+    assert _plugin_status("mnemosyne", enabled, disabled) == "in both lists"
+
+
+def test_plugins_list_row_emits_in_both_lists_via_real_getters(dual_list_home, monkeypatch, capsys) -> None:
+    """``plugins list`` must show 'in both lists' for a plugin on both sides of a refused config."""
+    import argparse
+    from hermes_cli.plugins_cmd import cmd_list
+    from hermes_cli.plugins_cmd_listing import _entry_status
+
+    # Monkeypatch discovery to return a single row that matches the dual-listed name.
+    monkeypatch.setattr("hermes_cli.plugins_cmd._discover_all_plugins", lambda: [
+        ("mnemosyne", "1.0", "test", "bundled", None, "mnemosyne"),
+    ])
+    args = argparse.Namespace(enabled=False, user=False, no_bundled=False, plain=True, json=False)
+    cmd_list(args)
+    out = capsys.readouterr().out
+    assert "in both lists" in out
