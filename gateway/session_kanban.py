@@ -64,8 +64,11 @@ def build_kanban_policy(connection, params, config):
     # to receive a root that did not contain its own scratch dir — its kernel
     # then saw the dispatcher-default workspace as unmanaged and
     # kanban_complete dropped every declared artifact (zero rows, ok answer).
+    # Keep the raw spelling: _managed_scratch_path_info matches the override
+    # lexically as configured, and _default_spawn hands the dispatcher's
+    # override through unresolved (symlink / Docker layouts).
     with kb.pin_first_board_resolution():
-        workspaces_root = str(kb.workspaces_root(board=board).resolve())
+        workspaces_root = str(kb.workspaces_root(board=board))
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
         profile=task.assignee, workspaces_root=workspaces_root,
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,

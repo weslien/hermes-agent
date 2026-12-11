@@ -78,20 +78,27 @@ def test_real_dispatcher_lifecycle(tmp_path, mode):
     print(json.dumps(receipt))
 
 
-def test_worker_context_root_matches_provisioned_workspace_under_pin(tmp_path, monkeypatch):
+@pytest.mark.parametrize('pin_spelled_through_symlink', [
+    pytest.param(False, id='real-dir'),
+    pytest.param(True, marks=pytest.mark.require_symlinks, id='symlinked'),
+])
+def test_worker_context_root_matches_provisioned_workspace_under_pin(tmp_path, monkeypatch, pin_spelled_through_symlink):
     """The worker's `HERMES_KANBAN_WORKSPACES_ROOT` must name the root the
-    dispatcher provisioned the workspace from.
+    dispatcher provisioned the workspace from, spelled the same way.
 
     Every dispatch shape resolves the root env-pin-first (inside
     ``pin_first_board_resolution`` or slugless), so with a gateway-unit
     ``HERMES_KANBAN_WORKSPACES_ROOT`` pin the workspace lands under the pin
     root. ``build_kanban_policy`` resolved ``workspaces_root(board=...)`` with
     explicit-board semantics, which ignore the ambient pin, and handed the
-    worker a root that does not contain its own scratch dir. The worker kernel
+    worker a root that did not contain its own scratch dir. The worker kernel
     then treated the dispatcher-default workspace as unmanaged and
     ``kanban_complete`` returned ok with zero ``task_attachments`` rows while
     the declared deliverables died with the workspace (t_9f0c56cd: three
-    declared artifacts, tool ok, ``attachments: []``).
+    declared artifacts, tool ok, ``attachments: []``). The root must also keep
+    the pin's raw spelling: ``_managed_scratch_path_info`` matches the override
+    lexically as configured, so a rebind resolved through a symlinked pin
+    fails the lexical check for the raw-spelled workspace just the same.
     """
     from contextlib import closing
     from hermes_cli import kanban_db as kb, kanban_db_workspace as kbw
@@ -105,6 +112,10 @@ def test_worker_context_root_matches_provisioned_workspace_under_pin(tmp_path, m
     monkeypatch.delenv('HERMES_DELEGATED_CHILD', raising=False)
     monkeypatch.setattr('hermes_cli.profiles.resolve_profile_env', lambda name: str(tmp_path) if name == 'default' else str(tmp_path / name))
     pin_root = tmp_path / 'kanban-workspaces'  # gateway-unit HERMES_KANBAN_WORKSPACES_ROOT
+    if pin_spelled_through_symlink:
+        real_root = tmp_path / 'real-workspaces'
+        real_root.mkdir()
+        pin_root.symlink_to(real_root, target_is_directory=True)
     monkeypatch.setenv('HERMES_KANBAN_WORKSPACES_ROOT', str(pin_root))
     kb.create_board('owned')  # explicit creation; connect() never creates a board (#43243)
     with closing(connect(board='owned')) as conn:
@@ -127,8 +138,9 @@ def test_worker_context_root_matches_provisioned_workspace_under_pin(tmp_path, m
               'platform_toolsets': {'cli': ['terminal', 'file']}}
     policy, _secrets = build_kanban_policy(connection, params, config)
     context = json.loads(policy.kanban_json)
-    assert context['workspaces_root'] == str(pin_root.resolve()), (
-        'the session rebind must carry the root the workspace was provisioned from')
+    assert context['workspaces_root'] == str(pin_root), (
+        'the session rebind must carry the root the workspace was provisioned from, '
+        'in the pin spelling _managed_scratch_path_info matches lexically')
 
     # bind_worker_context applies context['workspaces_root'] as the worker env
     # pin; under that pin the kernel must recognize its own scratch dir,
