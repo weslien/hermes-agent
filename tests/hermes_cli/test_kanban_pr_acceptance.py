@@ -474,6 +474,19 @@ def test_acceptance_rejects_mismatched_and_foreign_urls_without_network(
         assert receipt["ok"] is False, published
         assert receipt["detail"] == ("Supply metadata.published_pr matching "
                                      "the persisted completion contract."), published
+    # A slug contract is github.com at mint: an evroc GitLab merge request never
+    # satisfies it, whatever the path shape. The guard fires before any
+    # credential work, so the GitLab API stays untouched (t_9f0fa96b).
+    for contract, published in [
+        ("acme/repo", GL_URL),  # nested group path
+        ("acme/repo", "https://gitlab.evroc.dev/acme/repo/-/merge_requests/7"),  # flat-path twin
+    ]:
+        receipt = kpa.collect_acceptance(contract, published)
+        assert receipt["classification"] == "missing", published
+        assert receipt["ok"] is False, published
+        assert receipt["detail"] == ("An OWNER/REPO contract reads github.com only. Ask an operator "
+                                     "to change this card's completion contract to the exact "
+                                     "gitlab.evroc.dev merge request URL."), published
 
 
 def test_declared_contract_without_published_pr_still_reads_the_gitlab_token(

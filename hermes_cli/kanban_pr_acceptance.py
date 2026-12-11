@@ -137,8 +137,18 @@ def collect_acceptance(contract: str, published_pr: str | None,
         declared = _parse_pr_url(contract)
         url = contract if declared else published_pr
         pr = declared or _parse_pr_url(url or "")
-        if not pr or (not declared and f"{pr['owner']}/{pr['repo']}" != contract) or (declared and published_pr and published_pr != contract):
-            receipt["detail"] = "Supply metadata.published_pr matching the persisted completion contract."
+        slug = declared is None
+        # A slug names no host, so it reads github.com only; GitLab work re-mints
+        # the exact merge request URL (t_9f0fa96b).
+        cross = slug and bool(pr) and pr["platform"] != "github"
+        if (not pr or cross or (slug and f"{pr['owner']}/{pr['repo']}" != contract)
+                or (declared and published_pr and published_pr != contract)):
+            if cross:
+                receipt["detail"] = ("An OWNER/REPO contract reads github.com only. Ask an operator "
+                                     "to change this card's completion contract to the exact "
+                                     "gitlab.evroc.dev merge request URL.")
+            else:
+                receipt["detail"] = "Supply metadata.published_pr matching the persisted completion contract."
             return receipt
         receipt["pr_url"] = url
         if pr["platform"] == "gitlab":
