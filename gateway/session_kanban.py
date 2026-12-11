@@ -26,7 +26,16 @@ def build_kanban_policy(connection, params, config):
         raise RuntimeStoreError('invalid_params')
     try:
         board = kb._require_slug(params['board'])
-        path = Path(params['db']).resolve(strict=True) if 'db' in params else kb.kanban_db_path(board=board).resolve()
+        if 'db' in params:
+            path = Path(params['db']).resolve(strict=True)
+        else:
+            # Same pin-first resolution as the workspaces root below: the
+            # dispatcher's claim tick reads the pinned DB, so the policy must
+            # read it too — an explicit board reads a per-board file the
+            # claim never touched and refused every worker session adoption
+            # (stale_kanban_claim). No pin set: identical per-board path.
+            with kb.pin_first_board_resolution():
+                path = kb.kanban_db_path(board=board).resolve()
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             task = kb.get_task(conn, params['task_id'])
