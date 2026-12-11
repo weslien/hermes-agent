@@ -1,4 +1,5 @@
-"""Two lifecycle invariants, using real SQLite and a local GitHub HTTP contract.
+"""Lifecycle invariants plus URL parsing and rejection, using real SQLite
+and a local GitHub HTTP contract.
 
 GitLab merge-request contracts pin the same invariant against a local GitLab
 REST fake: state opened or merged plus green head-sha pipelines.
@@ -529,6 +530,9 @@ def test_parse_pr_url_rejects_malformed_urls_and_foreign_hostnames():
         "https://github.com/acme/repo/pull/7/",  # trailing slash
         "https://github.com/acme/repo/pulls/7",  # wrong path word
         "http://github.com/acme/repo/pull/7",  # not the https scheme
+        "https://gitlab.evroc.dev/acme/repo/-/merge_requests/7?view=diff",  # query
+        "https://gitlab.evroc.dev:8443/acme/repo/-/merge_requests/7",  # port
+        "https://GITLAB.EVROC.DEV/acme/repo/-/merge_requests/7",  # case variant
         "acme/repo",  # a slug is not a URL
     ]:
         assert kpa._parse_pr_url(url) is None, url
@@ -587,3 +591,27 @@ def test_acceptance_rejects_mismatched_and_foreign_urls_without_network(
         assert receipt["ok"] is False, published
         assert receipt["detail"] == ("Supply metadata.published_pr matching "
                                      "the persisted completion contract."), published
+
+
+def test_declared_contract_without_published_pr_still_reads_the_gitlab_token(
+        tmp_path, monkeypatch):
+    """A persisted GitLab merge-request URL contract stands alone: a
+    completion without published_pr still reads the token and the merge
+    request, so the contract URL is the single source of truth."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    token = []
+
+    def fake_gitlab(endpoint, tok):
+        token.append(tok)
+        if endpoint.endswith("pipelines?per_page=100"):
+            return []
+        return {"state": "merged", "sha": "a" * 40}
+
+    monkeypatch.setattr(kpa, "_gitlab_api", fake_gitlab)
+    monkeypatch.setattr("hermes_cli.config.get_env_value_prefer_dotenv",
+                        lambda key: "test-token")
+    receipt = kpa.collect_acceptance(GL_URL, None)
+    assert token and set(token) == {"test-token"}
+    assert receipt["pr_url"] == GL_URL
+    assert receipt["classification"] == "missing"
+    assert receipt["ok"] is False
