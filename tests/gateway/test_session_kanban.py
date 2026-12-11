@@ -225,3 +225,51 @@ def test_claim_reclaimed_before_admission_marker_is_refused(tmp_path, monkeypatc
     assert calls == []
     with closing(connect(board='owned')) as conn:
         assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='owner_admitted'", (task_id,)).fetchone()[0] == 0
+
+
+def test_policy_reads_the_pinned_db_not_the_per_board_file(tmp_path, monkeypatch):
+    """The claim tick resolves the board DB pin-first, so the policy must
+    read the pinned DB, not the per-board file.
+
+    The gateway's claim tick wraps dispatch in pin_first_board_resolution,
+    so on a host whose gateway unit pins HERMES_KANBAN_DB the task, its run
+    and its claim lock live in the pinned file. build_kanban_policy resolved
+    the DB with explicit-board semantics, which ignore the ambient pin, so
+    it read a per-board file the claim never touched: get_task was None and
+    every worker session adoption refused (stale_kanban_claim) on any
+    DB-pinned host. The 4-key form is accepted by build_kanban_policy's own
+    params validation: the claim tick resolves pin-first, so this fallback must
+    too — a pin host that receives it reads a per-board file the claim never
+    touched.
+    """
+    from contextlib import closing
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+    from gateway.session_contract import Principal
+    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.delenv('HERMES_DELEGATED_CHILD', raising=False)
+    monkeypatch.setattr('hermes_cli.profiles.resolve_profile_env', lambda name: str(tmp_path) if name == 'default' else str(tmp_path / name))
+    pinned_db = tmp_path / 'pinned' / 'board.db'  # non-canonical board file
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(pinned_db))
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    kb.create_board('owned')  # canonical per-board DB: schema, no tasks
+    with kb.pin_first_board_resolution():
+        kb.create_board('owned')  # schema at the pinned file
+        with closing(connect(board='owned')) as conn:
+            task_id = kb.create_task(conn, title='Pinned claim', assignee='default',
+                workspace_kind='dir', workspace_path=str(workspace))
+            kb.recompute_ready(conn)
+            task = kb.claim_task(conn, task_id)
+    assert task is not None
+    actor = Principal('owner', str(tmp_path), frozenset({'session:create'}), 'transport')
+    connection = SimpleNamespace(authority=SimpleNamespace(profile_id=str(tmp_path)), actor=actor, native_owner=True)
+    params = dict(board='owned', task_id=task.id, run_id=task.current_run_id, claim_lock=task.claim_lock)
+    from gateway.session_kanban import build_kanban_policy
+    config = {'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': ['terminal', 'file']}}
+    policy, _secrets = build_kanban_policy(connection, params, config)
+    context = json.loads(policy.kanban_json)
+    assert context['db'] == str(pinned_db.resolve())
+    assert context['db'] != str((tmp_path / 'kanban' / 'boards' / 'owned' / 'kanban.db').resolve())
