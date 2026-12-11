@@ -78,6 +78,73 @@ def test_real_dispatcher_lifecycle(tmp_path, mode):
     print(json.dumps(receipt))
 
 
+def test_worker_context_root_matches_provisioned_workspace_under_pin(tmp_path, monkeypatch):
+    """The worker's `HERMES_KANBAN_WORKSPACES_ROOT` must name the root the
+    dispatcher provisioned the workspace from.
+
+    Every dispatch shape resolves the root env-pin-first (inside
+    ``pin_first_board_resolution`` or slugless), so with a gateway-unit
+    ``HERMES_KANBAN_WORKSPACES_ROOT`` pin the workspace lands under the pin
+    root. ``build_kanban_policy`` resolved ``workspaces_root(board=...)`` with
+    explicit-board semantics, which ignore the ambient pin, and handed the
+    worker a root that does not contain its own scratch dir. The worker kernel
+    then treated the dispatcher-default workspace as unmanaged and
+    ``kanban_complete`` returned ok with zero ``task_attachments`` rows while
+    the declared deliverables died with the workspace (t_9f0c56cd: three
+    declared artifacts, tool ok, ``attachments: []``).
+    """
+    from contextlib import closing
+    from hermes_cli import kanban_db as kb, kanban_db_workspace as kbw
+    from hermes_cli.kanban_db_connect import connect
+    from gateway.session_contract import Principal
+    from hermes_cli.kanban_db_workspace import _managed_scratch_path_info
+    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.delenv('HERMES_KANBAN_DB', raising=False)
+    monkeypatch.delenv('HERMES_DELEGATED_CHILD', raising=False)
+    monkeypatch.setattr('hermes_cli.profiles.resolve_profile_env', lambda name: str(tmp_path) if name == 'default' else str(tmp_path / name))
+    pin_root = tmp_path / 'kanban-workspaces'  # gateway-unit HERMES_KANBAN_WORKSPACES_ROOT
+    monkeypatch.setenv('HERMES_KANBAN_WORKSPACES_ROOT', str(pin_root))
+    kb.create_board('owned')  # explicit creation; connect() never creates a board (#43243)
+    with closing(connect(board='owned')) as conn:
+        tid = kb.create_task(conn, title='pinned scratch', assignee='default')
+        kb.recompute_ready(conn)
+        # Claim + provision exactly like the dispatch tick: pin-first.
+        with kb.pin_first_board_resolution():
+            task = kb.claim_task(conn, tid)
+            ws = kbw.resolve_workspace(task, board='owned')
+        kbw.set_workspace_path(conn, tid, str(ws))
+        deliverable = ws / 'report.txt'
+        deliverable.write_text('the deliverable\n')
+    assert str(ws.parent) == str(pin_root), 'dispatch provisions under the pinned root'
+
+    actor = Principal('owner', str(tmp_path), frozenset({'session:create'}), 'transport')
+    connection = SimpleNamespace(authority=SimpleNamespace(profile_id=str(tmp_path)), actor=actor, native_owner=True)
+    params = dict(board='owned', task_id=tid, run_id=task.current_run_id, claim_lock=task.claim_lock)
+    from gateway.session_kanban import build_kanban_policy
+    config = {'model': {'default': 'loop-model', 'provider': 'custom'},
+              'platform_toolsets': {'cli': ['terminal', 'file']}}
+    policy, _secrets = build_kanban_policy(connection, params, config)
+    context = json.loads(policy.kanban_json)
+    assert context['workspaces_root'] == str(pin_root.resolve()), (
+        'the session rebind must carry the root the workspace was provisioned from')
+
+    # bind_worker_context applies context['workspaces_root'] as the worker env
+    # pin; under that pin the kernel must recognize its own scratch dir,
+    # stage every declared artifact, and clean the managed dir up.
+    monkeypatch.setenv('HERMES_KANBAN_WORKSPACES_ROOT', context['workspaces_root'])
+    assert _managed_scratch_path_info(ws)[0] is True
+    with closing(connect(board='owned')) as conn:
+        assert kb.complete_task(conn, tid, summary='pinned scratch done',
+                                 metadata={'artifacts': [str(deliverable)]}) is True
+        rows = kb.list_attachments(conn, tid)
+        assert len(rows) == 1, 'one task_attachments row per declared path'
+        assert rows[0].filename == 'report.txt'
+        assert Path(rows[0].stored_path).read_text() == 'the deliverable\n'
+    assert not ws.exists(), 'managed dispatcher-default workspace is cleaned at completion'
+
+
 def test_late_launcher_cannot_stamp_replacement_claim(tmp_path, monkeypatch):
     from contextlib import closing
     from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
