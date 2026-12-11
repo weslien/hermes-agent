@@ -2885,9 +2885,17 @@ def _persist_scratch_completion_artifacts(
     workspace = _scratch_workspace(conn, task_id)
     if workspace is None:
         return
-    is_managed, board = _managed_scratch_path_info(workspace)
-    if not is_managed:
-        return
+    # The task's own scratch workspace is authoritative for its declared
+    # artifacts. The managed-root test is a cleanup-safety gate (see
+    # _cleanup_workspace: it must not rmtree an unmanaged dir), not a
+    # persistence gate. A workspace whose path sits outside a recognized
+    # managed root is still this task's scratch dir, so stage its artifacts
+    # against the current board instead of silently dropping them. A silent
+    # drop lost the deliverable with the workspace (t_c575ebeb 2026-11-11,
+    # t_3f4a64ee 2026-12-11); the rows are the durable record. board may be
+    # None (the override root has no owning board); task_attachments_dir
+    # then resolves to the current board, which owns the task.
+    board = _managed_scratch_path_info(workspace)[1]
 
     try:
         workspace_root = workspace.resolve()
