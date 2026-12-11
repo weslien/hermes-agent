@@ -1,4 +1,8 @@
-"""Two lifecycle invariants, using real SQLite and a local GitHub HTTP contract."""
+"""Two lifecycle invariants, using real SQLite and a local GitHub HTTP contract.
+
+GitLab merge-request contracts pin the same invariant against a local GitLab
+REST fake: state opened or merged plus green head-sha pipelines.
+"""
 import json
 import os
 import sys
@@ -8,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_pr_acceptance as kpa
 from hermes_cli.kanban_db_connect import connect
 
 
@@ -347,3 +352,136 @@ def test_assigned_card_with_unresolvable_profile_is_auth_not_ambient(tmp_path, m
             "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,)).fetchone()[0])
     assert receipt["classification"] == "auth"
     assert "'ghost'" in receipt["detail"] and "cannot be resolved" in receipt["detail"]
+
+
+GL_URL = "https://gitlab.evroc.dev/engineering/team-ai/gl-repo/-/merge_requests/7"
+GL_HEAD = "a" * 40
+
+
+def _pipeline(pid, status, source, sha=GL_HEAD):
+    return {"id": pid, "sha": sha, "status": status, "source": source,
+            "web_url": f"https://gitlab.evroc.dev/pipelines/{pid}"}
+
+
+@pytest.fixture
+def gitlab(tmp_path, monkeypatch):
+    """Local GitLab REST: one MR endpoint, one pipelines endpoint, PRIVATE-TOKEN
+    auth asserted on every request. The token lives in the fake home's .env, so
+    the real credential loader is the code under test here."""
+    state = {"state": "merged", "sha": GL_HEAD, "pipelines": [], "mr_reads": 0,
+             "code": None, "reread_sha": None, "requests": [], "tokens": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            state["requests"].append(self.path)
+            state["tokens"].append(self.headers.get("PRIVATE-TOKEN"))
+            if state["code"]:
+                self.send_error(state["code"])
+                return
+            is_pipelines = self.path.endswith("/pipelines?per_page=100")
+            if is_pipelines:
+                value = [dict(p) for p in state["pipelines"]]
+            else:
+                state["mr_reads"] += 1
+                sha = state.get("reread_sha") if state["mr_reads"] >= 2 else None
+                value = {"state": state["state"], "sha": sha or state["sha"]}
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(value).encode())
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setattr(kpa, "_GITLAB_API",
+                        f"http://127.0.0.1:{server.server_port}/api/v4")
+
+    def no_gh(*args, **kwargs):
+        raise AssertionError("a GitLab acceptance read spawned gh")
+
+    monkeypatch.setattr(kpa.subprocess, "run", no_gh)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir(parents=True)
+    (tmp_path / "home" / ".env").write_text("GITLAB_TOKEN=glpat-test-token\n")
+    kb.init_db()
+    try:
+        yield state
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.platforms("linux")
+def test_gitlab_mr_completion_requires_green_head_pipelines(gitlab, monkeypatch):
+    """Opened or merged plus green head evidence completes the card; everything
+    else leaves it open with a specific pipeline reason."""
+    green = [_pipeline(51, "success", "push"), _pipeline(52, "success", "merge_request_event")]
+    scenarios = [
+        ("merged-green", {"state": "merged", "pipelines": green}, "success", True, ""),
+        ("opened-green", {"state": "opened",
+                          "pipelines": [_pipeline(52, "success", "merge_request_event")]},
+         "success", True, ""),
+        ("skipped-is-no-verdict", {"pipelines": [_pipeline(51, "skipped", "push"), green[1]]},
+         "success", True, ""),
+        ("retry-replaces-its-own-source",
+         {"pipelines": [_pipeline(51, "failed", "merge_request_event"), green[1]]},
+         "success", True, ""),
+        ("red-head-pipeline", {"pipelines": [_pipeline(51, "failed", "push")]},
+         "failure", False, "Pipeline 51"),
+        ("still-running", {"state": "opened", "pipelines": [_pipeline(51, "running", "merge_request_event")]},
+         "pending", False, "Pipeline 51"),
+        ("none-at-head-yet", {"state": "opened", "pipelines": [_pipeline(51, "success", "push", sha="b" * 40)]},
+         "missing", False, "No pipeline has run for merge request head"),
+        ("never-any-pipeline", {"state": "opened", "pipelines": []},
+         "missing", False, "No pipeline has run for this merge request"),
+        ("all-skipped", {"pipelines": [_pipeline(51, "skipped", "push")]},
+         "missing", False, "Every pipeline for merge request head"),
+        ("closed", {"state": "closed", "pipelines": green},
+         "failure", False, "Merge request state is closed"),
+        ("head-moved-while-collecting", {"reread_sha": "b" * 40, "pipelines": green},
+         "stale", False, "changed while collecting evidence"),
+        ("http-404", {"code": 404, "pipelines": green}, "auth", False, "HTTP 404"),
+        ("http-500", {"code": 500, "pipelines": green}, "infra", False, "unavailable or incomplete"),
+    ]
+    with connect() as conn:
+        for name, updates, classification, done, detail in scenarios:
+            gitlab.update(state="merged", sha=GL_HEAD, pipelines=green, mr_reads=0,
+                          code=None, reread_sha=None, tokens=[], requests=[])
+            gitlab.update(updates)
+            tid = kb.create_task(conn, title=name, completion_contract=GL_URL)
+            ok = kb.complete_task(conn, tid, result="done", metadata={"published_pr": GL_URL})
+            assert ok is done, name
+            task = kb.get_task(conn, tid)
+            assert task and (task.status == "done") is done, name
+            receipt = json.loads(conn.execute(
+                "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance' "
+                "ORDER BY id DESC", (tid,)).fetchone()[0])
+            assert receipt["classification"] == classification, name
+            assert receipt["ok"] is done, name
+            assert detail in receipt.get("detail", ""), (name, receipt.get("detail"))
+            assert set(gitlab["tokens"]) == {"glpat-test-token"}, name
+            assert gitlab["requests"][0] == ("/api/v4/projects/engineering%2Fteam-ai%2Fgl-repo"
+                                             "/merge_requests/7"), name
+        # The witnessed green case grades both sources' latest head pipelines.
+        gitlab.update(mr_reads=0, code=None, reread_sha=None, state="merged", tokens=[],
+                      requests=[], pipelines=green)
+        tid = kb.create_task(conn, title="evidence rows", completion_contract=GL_URL)
+        assert kb.complete_task(conn, tid, result="done", metadata={"published_pr": GL_URL})
+        receipt = json.loads(conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance' "
+            "ORDER BY id DESC", (tid,)).fetchone()[0])
+        assert receipt["head_sha"] == GL_HEAD
+        assert [(c["name"], c["source"], c["classification"]) for c in receipt["checks"]] == [
+            ("pipeline 51", "push", "success"), ("pipeline 52", "merge_request_event", "success")]
+        # A home with no configured token is an identity failure, not a blip, and
+        # must not touch the network at all.
+        monkeypatch.setattr("hermes_cli.config.get_env_value_prefer_dotenv", lambda _key: None)
+        gitlab.update(mr_reads=0, requests=[], tokens=[])
+        receipt = kpa.collect_acceptance(GL_URL, GL_URL)
+        assert (receipt["ok"], receipt["classification"]) == (False, "auth")
+        assert receipt["detail"] == ("GITLAB_TOKEN is not set in ~/.hermes/.env; set it, "
+                                     "then retry completion.")
+        assert gitlab["requests"] == []

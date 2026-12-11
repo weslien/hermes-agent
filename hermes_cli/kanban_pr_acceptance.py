@@ -1,4 +1,4 @@
-"""Exact-head GitHub acceptance for explicitly declared PR tasks.
+"""Exact-head acceptance for explicitly declared PR and merge-request tasks.
 
 Network work happens outside SQLite transactions. The lifecycle owner persists
 receipts only after rechecking the captured run/status/contract under its lock.
@@ -7,18 +7,26 @@ receipts only after rechecking the captured run/status/contract under its lock.
 login: :func:`_gh_env` resolves that profile's own credentials/config for the
 subprocess — a multi-profile host's default ``gh`` login cannot read another
 org's private repos (#122689).
+
+GitLab acceptance reads the head pipelines through the GitLab REST API with the
+``GITLAB_TOKEN`` from ``~/.hermes/.env``, because no per-profile GitLab login
+exists to resolve.
 """
 from __future__ import annotations
 
 import json
 import re
 import subprocess
+import urllib.error
+import urllib.request
 from pathlib import Path
 from urllib.parse import quote
 
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _PR = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
 _MR = re.compile(r"https://gitlab\.evroc\.dev/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)/-/merge_requests/([1-9][0-9]*)")
+# REST root for the MR read; a seam because _MR already pins the one host accepted.
+_GITLAB_API = "https://gitlab.evroc.dev/api/v4"
 
 
 def _parse_pr_url(url: str) -> dict | None:
@@ -157,7 +165,6 @@ def collect_acceptance(contract: str, published_pr: str | None,
                "recovery": "Fix required failures, rerun infrastructure checks or wait, then retry completion. "
                            "Use kanban_block if human input is needed; receipts remain on the task event log."}
     try:
-        profile_home = _assignee_profile_home(assignee)
         declared = _parse_pr_url(contract)
         url = contract if declared else published_pr
         pr = declared or _parse_pr_url(url or "")
@@ -166,9 +173,23 @@ def collect_acceptance(contract: str, published_pr: str | None,
             return receipt
         receipt["pr_url"] = url
         if pr["platform"] == "gitlab":
-            # t_62d4280c fills this branch with the GitLab pipeline head-SHA CI check.
-            receipt["detail"] = "GitLab merge request CI verification is not implemented yet (t_62d4280c); complete it, then retry."
-            return receipt
+            # GitLab auth is one host token from ~/.hermes/.env, so an unresolvable
+            # assignee profile (a gh identity problem) must not block the read.
+            try:
+                return _collect_gitlab(receipt, pr)
+            except _GateAuthError as exc:
+                receipt.update(classification="auth",
+                               detail=f"GitLab refused the acceptance read ({exc}); fix the "
+                                      "GITLAB_TOKEN in ~/.hermes/.env or its access to the "
+                                      "project, then retry completion.")
+                return receipt
+            except (OSError, ValueError, KeyError, TypeError, IndexError):
+                # Fail closed like the GitHub read; never persist the response body.
+                receipt.update(classification="infra",
+                               detail="GitLab acceptance evidence unavailable or incomplete; "
+                                      "check network access to gitlab.evroc.dev and retry.")
+                return receipt
+        profile_home = _assignee_profile_home(assignee)
         owner, name, number = pr["owner"], pr["repo"], pr["number"]
         repo = f"{owner}/{name}"
         query = f'{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{pullRequest(number:{number:d}){{headRefOid baseRefName state\n            baseRef{{branchProtectionRule{{requiredStatusChecks{{context app{{databaseId}}}}}}}}}}}}}}'
@@ -272,3 +293,107 @@ def _classify(check: dict, sha: str, outcome: str | None, is_run: bool) -> str:
     if outcome is None:
         return "infra"
     return {"success": "success", "failure": "failure", "error": "infra", "pending": "pending"}.get(outcome, "infra")
+
+
+# Pipeline-status buckets. Any status outside both (failed, canceled,
+# startup_failure, unknown) fails closed as "failure", like _classify's default.
+_GITLAB_GREEN = {"success", "passed"}
+_GITLAB_RUNNING = {"created", "manual", "preparing", "pending", "running",
+                   "scheduled", "waiting_for_resource"}
+
+
+def _gitlab_api(endpoint: str, token: str):
+    """GitLab REST twin of :func:`_api`: PRIVATE-TOKEN auth and the same auth
+    split — 401/403/404 means this token cannot see the project or merge request,
+    an identity problem to fix, not a blip to retry. Only the status code and
+    endpoint path are persisted, never the response body or headers (credentials)."""
+    request = urllib.request.Request(f"{_GITLAB_API}/{endpoint}",
+                                     headers={"PRIVATE-TOKEN": token})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403, 404):
+            raise _GateAuthError(f"HTTP {exc.code} on {endpoint.split('?')[0]}") from None
+        raise
+
+
+def _collect_gitlab(receipt: dict, pr: dict) -> dict:
+    """Head evidence for a GitLab merge request, mirroring the github.com
+    check-run rule: state opened or merged, then every pipeline source's latest
+    pipeline for the head SHA green. The token comes from the shared
+    ``~/.hermes/.env`` credential loader because GitLab has no per-profile
+    gh login to resolve."""
+    from hermes_cli.config import get_env_value_prefer_dotenv
+    token = get_env_value_prefer_dotenv("GITLAB_TOKEN")
+    if not token:
+        # gh parity: its exit-4 "no login" is auth, not a blip to retry.
+        receipt.update(classification="auth",
+                       detail="GITLAB_TOKEN is not set in ~/.hermes/.env; set it, "
+                              "then retry completion.")
+        return receipt
+    project = quote(f"{pr['owner']}/{pr['repo']}", safe="")
+    endpoint = f"projects/{project}/merge_requests/{pr['number']:d}"
+    mr = _gitlab_api(endpoint, token)
+    sha, state = mr["sha"], mr["state"]
+    receipt["head_sha"] = sha
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("merge request head is unavailable")
+    if state not in {"opened", "merged"}:
+        receipt.update(classification="failure",
+                       detail=f"Merge request state is {state}; only opened or merged "
+                              "can pass acceptance.")
+        return receipt
+    pipelines = _gitlab_api(f"{endpoint}/pipelines?per_page=100", token)
+    if len(pipelines) == 100:
+        # Fail closed like the check-run census: one page must hold every pipeline.
+        raise ValueError("Incomplete pipeline pagination")
+    if not pipelines:
+        receipt.update(classification="missing",
+                       detail="No pipeline has run for this merge request; configure "
+                              "project CI or use a local-only contract.")
+        return receipt
+    head = [p for p in pipelines if p.get("sha") == sha]
+    if not head:
+        receipt.update(classification="missing",
+                       detail=f"No pipeline has run for merge request head {sha}; "
+                              "retry when CI starts.")
+        return receipt
+    # One verdict per pipeline source at the head: a retry replaces its
+    # predecessor at the same sha, while a distinct source (push vs
+    # merge_request_event) is separate evidence.
+    latest = {}
+    for pipeline in sorted(head, key=lambda p: p["id"]):
+        latest[pipeline.get("source") or f"pipeline-{pipeline['id']}"] = pipeline
+    # A skipped pipeline carries no CI verdict; GitLab's merge gate skips them.
+    evidence = [p for p in latest.values() if p.get("status") != "skipped"]
+    if not evidence:
+        receipt.update(classification="missing",
+                       detail=f"Every pipeline for merge request head {sha} was "
+                              "skipped; no CI evidence.")
+        return receipt
+    outcomes = []
+    for pipeline in sorted(evidence, key=lambda p: p["id"]):
+        status = pipeline.get("status")
+        classification = ("success" if status in _GITLAB_GREEN else
+                          "pending" if status in _GITLAB_RUNNING else "failure")
+        outcomes.append(classification)
+        receipt["checks"].append({"name": f"pipeline {pipeline['id']}",
+                                  "source": pipeline.get("source"), "id": pipeline["id"],
+                                  "url": pipeline.get("web_url"), "head_sha": sha,
+                                  "classification": classification, "conclusion": status})
+    # Re-read after the evidence: old-head successes are never transferable.
+    current = _gitlab_api(endpoint, token)
+    if current["sha"] != sha or current["state"] not in {"opened", "merged"}:
+        receipt.update(classification="stale",
+                       detail="Merge request head changed while collecting evidence; retry.")
+        return receipt
+    receipt["classification"] = ("failure" if "failure" in outcomes else
+                                 "pending" if "pending" in outcomes else "success")
+    if receipt["classification"] != "success":
+        bad = next(c for c in receipt["checks"]
+                   if c["classification"] == receipt["classification"])
+        receipt["detail"] = (f"Pipeline {bad['id']} for head {sha} status is "
+                             f"{bad['conclusion']}, not success.")
+    receipt["ok"] = receipt["classification"] == "success"
+    return receipt
