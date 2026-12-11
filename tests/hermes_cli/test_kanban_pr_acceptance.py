@@ -368,3 +368,105 @@ def test_gitlab_mr_completion_requires_green_head_pipelines(gitlab, monkeypatch)
         assert receipt["detail"] == ("GITLAB_TOKEN is not set in ~/.hermes/.env; set it, "
                                      "then retry completion.")
         assert gitlab["requests"] == []
+
+
+# --- URL parsing and contract boundaries: two accepted URL families only ---
+
+GH_URL = "https://github.com/acme/repo/pull/7"
+GL_FLAT = "https://gitlab.evroc.dev/team-ai/roc/-/merge_requests/24"
+
+
+def test_parse_pr_url_normalizes_github_and_gitlab_urls():
+    """Regression guard: both platforms parse to one dict shape (platform,
+    hostname, owner, repo, int number), and a GitLab project may nest under
+    group paths, so owner holds the group part."""
+    cases = [
+        (GH_URL, {"platform": "github", "hostname": "github.com",
+                  "owner": "acme", "repo": "repo", "number": 7}),
+        (GL_FLAT, {"platform": "gitlab", "hostname": "gitlab.evroc.dev",
+                   "owner": "team-ai", "repo": "roc", "number": 24}),
+        (GL_URL, {"platform": "gitlab", "hostname": "gitlab.evroc.dev",
+                  "owner": "engineering/team-ai", "repo": "gl-repo",
+                  "number": 7}),
+    ]
+    for url, expected in cases:
+        assert kpa._parse_pr_url(url) == expected, url
+
+
+def test_parse_pr_url_rejects_malformed_urls_and_foreign_hostnames():
+    """Only github.com pull and gitlab.evroc.dev merge-request URLs parse;
+    look-alike hosts, wrong paths and bad numbers stay None, so acceptance
+    cannot start a network read on them."""
+    for url in [
+        "https://gitlab.com/acme/repo/-/merge_requests/7",  # public GitLab host
+        "https://example.com/acme/repo/pull/7",  # foreign host
+        "https://gitlab.evroc.devil.com/a/r/-/merge_requests/7",  # look-alike
+        "https://github.example.com/acme/repo/pull/7",  # look-alike
+        "https://gitlab.evroc.dev/acme/repo/merge_requests/7",  # no /-/ part
+        "https://gitlab.evroc.dev/acme/-/merge_requests/7",  # no project part
+        "https://gitlab.evroc.dev/acme/repo/-/merge_requests/0",  # MR ids start at 1
+        "https://gitlab.evroc.dev/acme/repo/-/merge_requests/7/",  # trailing slash
+        "https://github.com/acme/repo/pull/0",  # PR ids start at 1
+        "https://github.com/acme/repo/pull/x",  # not a number
+        "https://github.com/acme/repo/pull/7/extra",  # trailing path
+        "https://github.com/acme/repo/pull/7/",  # trailing slash
+        "https://github.com/acme/repo/pulls/7",  # wrong path word
+        "http://github.com/acme/repo/pull/7",  # not the https scheme
+        "acme/repo",  # a slug is not a URL
+    ]:
+        assert kpa._parse_pr_url(url) is None, url
+
+
+def test_validate_contract_rejects_foreign_hosts_and_malformed_urls():
+    """Contracts stay local-only, OWNER/REPO, or an exact pull/merge-request
+    URL. A nested GitLab slug cannot stand in for its merge-request URL, and
+    foreign-host or malformed URLs are rejected at creation time."""
+    assert kpa.validate_contract(None) == "local-only"
+    assert kpa.validate_contract("local-only") == "local-only"
+    assert kpa.validate_contract("acme/repo") == "acme/repo"
+    for url in (GH_URL, GL_URL, GL_FLAT):
+        assert kpa.validate_contract(url) == url
+    for bad in [
+        "engineering/team-ai/gl-repo",  # nested slug, not the MR URL
+        "acme/repo/extra",  # three segments is not OWNER/REPO
+        "https://gitlab.com/acme/repo/-/merge_requests/7",  # foreign host
+        "https://github.com/acme/repo/pull/7/",  # trailing slash
+        "https://github.com/acme/repo/pulls/7",  # wrong path word
+    ]:
+        with pytest.raises(ValueError, match="completion_contract"):
+            kpa.validate_contract(bad)
+
+
+def test_acceptance_rejects_mismatched_and_foreign_urls_without_network(
+        tmp_path, monkeypatch):
+    """The guard refuses a published URL from another platform, a sibling
+    merge request, or a foreign host before any credential work: gh, the
+    GitLab API and the dotenv loader are never touched."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+
+    def no_gh(*args, **kwargs):
+        raise AssertionError("a rejected URL spawned gh")
+
+    def no_gitlab(endpoint, token):
+        raise AssertionError("a rejected URL reached the GitLab API")
+
+    monkeypatch.setattr(kpa.subprocess, "run", no_gh)
+    monkeypatch.setattr(kpa, "_gitlab_api", no_gitlab)
+    monkeypatch.setattr(
+        "hermes_cli.config.get_env_value_prefer_dotenv",
+        lambda key: pytest.fail(f"a rejected URL read {key} from .env"))
+    rejected = [
+        # A declared MR URL contract takes only its own URL as published_pr.
+        (GL_URL, GH_URL),  # a github.com PR cannot carry a GitLab contract
+        (GL_URL, "https://gitlab.evroc.dev/engineering/team-ai/gl-repo/-/merge_requests/8"),
+        (GL_URL, "https://gitlab.com/engineering/team-ai/gl-repo/-/merge_requests/7"),
+        # An OWNER/REPO contract needs its own repo's github.com PR.
+        ("acme/repo", "https://gitlab.com/acme/repo/-/merge_requests/7"),
+        ("acme/repo", "https://github.com/acme/repo/pulls/7"),
+    ]
+    for contract, published in rejected:
+        receipt = kpa.collect_acceptance(contract, published)
+        assert receipt["classification"] == "missing", published
+        assert receipt["ok"] is False, published
+        assert receipt["detail"] == ("Supply metadata.published_pr matching "
+                                     "the persisted completion contract."), published
