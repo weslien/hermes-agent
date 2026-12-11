@@ -18,13 +18,28 @@ from urllib.parse import quote
 
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _PR = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
+_MR = re.compile(r"https://gitlab\.evroc\.dev/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)/-/merge_requests/([1-9][0-9]*)")
+
+
+def _parse_pr_url(url: str) -> dict | None:
+    """Normalized reference the CI-check step branches on: platform, hostname,
+    owner, repo, number. GitHub is owner/repo; a GitLab project nests under
+    group paths, so owner is one or more segments (engineering/team-ai) and
+    owner/repo is the GitLab project path."""
+    if (match := _PR.fullmatch(url)):
+        owner, name = match[1].split("/")
+        return {"platform": "github", "hostname": "github.com", "owner": owner, "repo": name, "number": int(match[2])}
+    if (match := _MR.fullmatch(url)):
+        *owner, name = match[1].split("/")
+        return {"platform": "gitlab", "hostname": "gitlab.evroc.dev", "owner": "/".join(owner), "repo": name, "number": int(match[2])}
+    return None
 
 
 def validate_contract(value: str | None) -> str:
     if value is None or value == "local-only":
         return "local-only"
-    if not isinstance(value, str) or not (_REPO.fullmatch(value) or _PR.fullmatch(value)):
-        raise ValueError("completion_contract must be local-only, OWNER/REPO, or an exact GitHub PR URL")
+    if not isinstance(value, str) or not (_REPO.fullmatch(value) or _parse_pr_url(value)):
+        raise ValueError("completion_contract must be local-only, OWNER/REPO, or an exact GitHub PR or GitLab merge request URL")
     return value
 
 
@@ -143,15 +158,19 @@ def collect_acceptance(contract: str, published_pr: str | None,
                            "Use kanban_block if human input is needed; receipts remain on the task event log."}
     try:
         profile_home = _assignee_profile_home(assignee)
-        declared = _PR.fullmatch(contract)
+        declared = _parse_pr_url(contract)
         url = contract if declared else published_pr
-        match = _PR.fullmatch(url or "")
-        if not match or (not declared and match[1] != contract) or (declared and published_pr and published_pr != contract):
+        pr = declared or _parse_pr_url(url or "")
+        if not pr or (not declared and f"{pr['owner']}/{pr['repo']}" != contract) or (declared and published_pr and published_pr != contract):
             receipt["detail"] = "Supply metadata.published_pr matching the persisted completion contract."
             return receipt
-        repo, number = match[1], int(match[2])
         receipt["pr_url"] = url
-        owner, name = repo.split("/")
+        if pr["platform"] == "gitlab":
+            # t_62d4280c fills this branch with the GitLab pipeline head-SHA CI check.
+            receipt["detail"] = "GitLab merge request CI verification is not implemented yet (t_62d4280c); complete it, then retry."
+            return receipt
+        owner, name, number = pr["owner"], pr["repo"], pr["number"]
+        repo = f"{owner}/{name}"
         query = f'{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{pullRequest(number:{number:d}){{headRefOid baseRefName state\n            baseRef{{branchProtectionRule{{requiredStatusChecks{{context app{{databaseId}}}}}}}}}}}}}}'
         repository = _api("graphql", query=query, profile_home=profile_home)["data"]["repository"]
         if repository is None:
