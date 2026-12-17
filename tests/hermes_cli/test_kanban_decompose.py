@@ -250,3 +250,179 @@ def test_decompose_returns_false_when_task_not_triage(kanban_home):
     assert outcome.ok is False
 
 
+def test_decompose_refuses_a_board_listed_in_auto_decompose_skip_boards(kanban_home, monkeypatch):
+    """A board in ``kanban.auto_decompose_skip_boards`` never decomposes, on any
+    surface. 2026-12-17: the auto tick swept a desk board's minted intent records
+    and the dispatcher ran the slices as real work."""
+    kb.create_board("ai-intents")
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "ai-intents")
+    with kbc.connect() as conn:
+        tid = kb.create_task(
+            conn, title="desk lane",
+            body="INTENT: The kanban auto-decomposer never races the desk lane mint",
+            triage=True,
+        )
+
+    patches = _patch_list_profiles(["orchestrator"])
+    for p in patches:
+        p.start()
+    try:
+        with patch("agent.auxiliary_client.call_llm") as llm, patch(
+            "hermes_cli.config.load_config_readonly",
+            return_value={"kanban": {"auto_decompose_skip_boards": ["ai-intents"]}},
+        ):
+            outcome = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert outcome.ok is False
+    assert "auto_decompose_skip_boards" in outcome.reason
+    assert "ai-intents" in outcome.reason
+    llm.assert_not_called()  # the guard spends no auxiliary tokens
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).status == "triage"  # guard left the record unsliced
+
+
+def test_decompose_refuses_an_intent_record_body(kanban_home):
+    """Line 1 ``INTENT:`` without a lane id is the intent record: desk-owned
+    and never sliced, even on a board the skip list does not name."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(
+            conn, title="desk lane",
+            body="INTENT: The kanban auto-decomposer never races the desk lane mint",
+            triage=True,
+        )
+
+    patches = _patch_list_profiles(["orchestrator"])
+    for p in patches:
+        p.start()
+    try:
+        with patch("agent.auxiliary_client.call_llm") as llm:
+            outcome = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert outcome.ok is False
+    assert "intent record" in outcome.reason
+    llm.assert_not_called()
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).status == "triage"
+
+
+def test_decompose_refuses_prose_that_mimics_a_lane_id(kanban_home):
+    """Line 1 prose that merely starts like an id ("INTENT: t_deadline
+    slipping") is the intent record, not a stamp: the stamp arm trusts only
+    real kanban id anatomy (t_ + 8-or-more lowercase hex), so lookalike desk
+    prose cannot be sliced by mimicking the stamp shape."""
+    mimics = [
+        "INTENT: t_deadline slipping is not a lane id",
+        "INTENT: t_shirt inventory rollout",
+        "INTENT: t_1eet check",
+    ]
+    tids = []
+    with kbc.connect() as conn:
+        for body in mimics:
+            tids.append(kb.create_task(conn, title="desk lane", body=body, triage=True))
+
+    patches = _patch_list_profiles(["orchestrator"])
+    for p in patches:
+        p.start()
+    try:
+        for tid in tids:
+            with patch("agent.auxiliary_client.call_llm") as llm:
+                outcome = decomp.decompose_task(tid, author="me")
+            assert outcome.ok is False, outcome.reason
+            assert "intent record" in outcome.reason
+            llm.assert_not_called()
+    finally:
+        for p in patches:
+            p.stop()
+
+    with kbc.connect() as conn:
+        for tid in tids:
+            assert kb.get_task(conn, tid).status == "triage"
+
+
+def test_decompose_fanout_slices_carry_the_intent_stamp_and_link_to_the_root(kanban_home):
+    """Line 1 ``INTENT: t_<id>`` stamps a work card; every slice carries the
+    stamp on line 1, verbatim, and the graph write links each slice under the
+    root."""
+    stamp = "INTENT: t_1a2b3c4d"
+    with kbc.connect() as conn:
+        tid = kb.create_task(
+            conn, title="worker lane", body=stamp + "\nTask: land the guard.", triage=True,
+        )
+
+    llm_payload = jsonlib.dumps({
+        "fanout": True,
+        "rationale": "two slices",
+        "tasks": [
+            {"title": "research", "body": "find the desk path", "assignee": "researcher", "parents": []},
+            {"title": "build", "body": "code it", "assignee": "engineer", "parents": [0]},
+        ],
+    })
+
+    patches = _patch_list_profiles(["orchestrator", "researcher", "engineer"])
+    for p in patches:
+        p.start()
+    try:
+        with _patch_aux_client(llm_payload):
+            outcome = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert outcome.ok, outcome.reason
+    assert len(outcome.child_ids) == 2
+    with kbc.connect() as conn:
+        c0 = kb.get_task(conn, outcome.child_ids[0])
+        c1 = kb.get_task(conn, outcome.child_ids[1])
+        links = {
+            (row["parent_id"], row["child_id"])
+            for row in conn.execute(
+                "SELECT parent_id, child_id FROM task_links WHERE parent_id = ? OR child_id = ?",
+                (tid, tid),
+            )
+        }
+    assert c0.body.split("\n", 1)[0] == stamp
+    assert c1.body.split("\n", 1)[0] == stamp
+    # The root waits on every slice: each child holds its slice -> root edge.
+    assert (c0.id, tid) in links and (c1.id, tid) in links
+
+
+def test_decompose_single_keeps_the_intent_stamp_on_line1(kanban_home):
+    """``fanout=false`` keeps the stamp too: the promoted body keeps the
+    parent's line 1 at its top."""
+    stamp = "INTENT: t_1a2b3c4d"
+    with kbc.connect() as conn:
+        tid = kb.create_task(
+            conn, title="worker lane", body=stamp + "\nTask: land the guard.", triage=True,
+        )
+
+    llm_payload = jsonlib.dumps({
+        "fanout": False,
+        "rationale": "single unit",
+        "title": "Tightened title",
+        "body": "Goal: land the guard.",
+        "assignee": None,
+    })
+
+    patches = _patch_list_profiles(["orchestrator"])
+    for p in patches:
+        p.start()
+    try:
+        with _patch_aux_client(llm_payload):
+            outcome = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert outcome.ok, outcome.reason
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, tid)
+    assert task is not None
+    # A childless promotee lands ready, not todo; the stamp is the contract here.
+    assert task.status != "triage"
+    assert task.body.split("\n", 1)[0] == stamp

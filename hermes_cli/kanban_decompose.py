@@ -108,6 +108,15 @@ Default assignee (used when no profile fits a task): {default_assignee}
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
 
+# Desk-lane shapes: body line 1 ``INTENT: t_<id>`` stamps a work card with its
+# intent lane, while ``INTENT: <prose>`` (no id) is the intent record itself.
+# The record is desk-owned and must never decompose (2026-12-17: the auto tick
+# sliced a freshly minted intent and the dispatcher ran its orphan tasks).
+# The stamp arm trusts only real kanban id anatomy (``t_`` + 8-or-more
+# lowercase hex, the anatomy _TASK_ID_PROSE_RE already calibrates), so desk
+# prose like ``INTENT: t_deadline slipping`` cannot pass as a stamp.
+_INTENT_STAMP_RE = re.compile(r"^INTENT:\s*t_[a-f0-9]{8,}\b")
+
 
 @dataclass
 class DecomposeOutcome:
@@ -197,8 +206,25 @@ class _Routing:
     orchestrator: str
     default_assignee: str
     auto_promote: bool
+    skip_boards: frozenset[str]
     roster: list[dict]
     valid_names: set[str]
+
+
+def _skip_boards(kanban_cfg: object) -> frozenset[str]:
+    """``kanban.auto_decompose_skip_boards`` board slugs, lowercased the way
+    ``_normalize_board_slug`` shapes every stored board, so a case typo still
+    shelters the board it names; a value that is not a slug or a list of
+    slugs reads as empty, so another typo never blocks a board the operator
+    meant to decompose (fail open)."""
+    raw = kanban_cfg.get("auto_decompose_skip_boards") if isinstance(kanban_cfg, dict) else None
+    if isinstance(raw, str):
+        raw = [raw]  # a lone slug: `auto_decompose_skip_boards: ai-intents`
+    if not isinstance(raw, list):
+        return frozenset()
+    return frozenset(
+        s.strip().lower() for s in raw if isinstance(s, str) and s.strip()
+    )
 
 
 def _load_routing(*, root_assignee: Optional[str] = None) -> _Routing:
@@ -213,14 +239,38 @@ def _load_routing(*, root_assignee: Optional[str] = None) -> _Routing:
         orchestrator=_resolve_profile_from_cfg(cfg, "orchestrator_profile", fallback=root_assignee),
         default_assignee=_resolve_profile_from_cfg(cfg, "default_assignee", fallback=root_assignee),
         auto_promote=bool(kanban_cfg.get("auto_promote_children", True)),
+        skip_boards=_skip_boards(kanban_cfg),
         roster=roster,
         valid_names=valid_names,
     )
 
 
-def _apply_single(task: kb.Task, parsed: dict, routing: _Routing, author: str) -> DecomposeOutcome:
+def _intent_line(body: Optional[str]) -> tuple[Optional[str], bool]:
+    """``(line1, stamped)``: line1 is body line 1 when it starts ``INTENT:``,
+    else None; stamped is True only for the lane-stamp shape ``INTENT: t_<id>``
+    (a plain ``INTENT: <prose>`` line is the intent record itself)."""
+    line1 = (body or "").split("\n", 1)[0].strip()
+    if not line1.startswith("INTENT:"):
+        return None, False
+    return line1, bool(_INTENT_STAMP_RE.match(line1))
+
+
+def _carry_stamp(body: Optional[str], line1: str) -> str:
+    """The body with the parent's ``INTENT:`` lane stamp (its stripped line 1)
+    on top, as-is; a reply that already echoes the stamp as line 1 is not
+    doubled."""
+    if body and body.split("\n", 1)[0].strip() == line1:
+        return body
+    return f"{line1}\n\n{body}" if body else line1
+
+
+def _apply_single(task: kb.Task, parsed: dict, routing: _Routing, author: str,
+                  stamp_line: str = "") -> DecomposeOutcome:
     """``fanout=false``: single-task spec promotion (same effect as specify)."""
     title_val, body_val = _title_body(parsed)
+    if stamp_line:
+        # A stamped lane keeps its stamp through the LLM rewrite.
+        body_val = _carry_stamp(body_val, stamp_line)
     assignee_val = None
     if not task.assignee:
         assignee_val = _normalize_assignee_choice(
@@ -271,13 +321,19 @@ def _clean_children(task_id: str, raw_tasks: list, routing: _Routing) -> tuple[l
     return children, ""
 
 
-def _apply_fanout(task_id: str, parsed: dict, routing: _Routing, author: str) -> DecomposeOutcome:
+def _apply_fanout(task_id: str, parsed: dict, routing: _Routing, author: str,
+                 stamp_line: str = "") -> DecomposeOutcome:
     raw_tasks = parsed.get("tasks") or []
     if not isinstance(raw_tasks, list) or not raw_tasks:
         return DecomposeOutcome(task_id, False, "decomposer returned fanout=true with empty tasks list")
     children, reason = _clean_children(task_id, raw_tasks, routing)
     if reason:
         return DecomposeOutcome(task_id, False, reason)
+    if stamp_line:
+        # Every slice of a stamped lane carries the parent's INTENT stamp on
+        # line 1 so a desk sweep can trace each slice back to its intent.
+        for child in children:
+            child["body"] = _carry_stamp(child["body"], stamp_line)
     try:
         with kbc.connect_closing() as conn:
             child_ids = decompose_triage_task(
@@ -307,13 +363,26 @@ def decompose_task(
     timeout: Optional[int] = None,
 ) -> DecomposeOutcome:
     """Decompose a triage task into a graph of child tasks. Expected failures
-    (not in triage, no aux client, API error, malformed/empty reply) surface
-    as ``ok=False``."""
+    (not in triage, no aux client, API error, malformed/empty reply, a
+    desk-owned card) surface as ``ok=False``."""
     task, reason = _load_triage_task(task_id)
     if task is None:
         return DecomposeOutcome(task_id, False, reason)
 
     routing = _load_routing(root_assignee=task.assignee)
+    stamp_line, stamped = _intent_line(task.body)
+    # Desk guard, before any LLM spend: a listed board never decomposes, and an
+    # intent record stays a record — its slices read as completed desk work.
+    board = kb.get_current_board()
+    if board in routing.skip_boards:
+        return DecomposeOutcome(
+            task_id, False, f"board {board!r} is in kanban.auto_decompose_skip_boards",
+        )
+    if stamp_line is not None and not stamped:
+        return DecomposeOutcome(
+            task_id, False,
+            "intent record: line 1 starts INTENT: without an intent id; the desk owns its lanes",
+        )
     raw, reason = _call_aux(
         "decompose", task_id, aux_task="kanban_decomposer", system=_SYSTEM_PROMPT,
         user=_USER_TEMPLATE.format(
@@ -332,8 +401,8 @@ def decompose_task(
 
     audit_author = author or _profile_author()
     if not parsed.get("fanout"):
-        return _apply_single(task, parsed, routing, audit_author)
-    return _apply_fanout(task_id, parsed, routing, audit_author)
+        return _apply_single(task, parsed, routing, audit_author, stamp_line or "")
+    return _apply_fanout(task_id, parsed, routing, audit_author, stamp_line or "")
 
 
 def list_triage_ids(*, tenant: Optional[str] = None) -> list[str]:

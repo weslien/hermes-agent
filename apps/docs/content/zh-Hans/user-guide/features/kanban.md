@@ -445,6 +445,7 @@ hermes dashboard        # 导航栏中出现 "Kanban" 标签页，位于 "Skills
 |---|---|---|
 | `auto_decompose` | `true` | 调度器每 tick 为 Triage 任务运行内置分解器；它不会限制智能体驱动的 `kanban_create` 或创建者唤醒回合。 |
 | `auto_decompose_per_tick` | `3` | 每个调度器 tick 的分解上限。超出部分推迟到下一个 tick。 |
+| `auto_decompose_skip_boards` | `[]` | 分解器绝不在其上运行的看板 slug。自动 tick 会跳过这些看板，`decompose_task` 也会在所有入口（CLI、仪表盘、聊天）拒绝它们。用于由 desk（值班台）持有的看板（如 `ai-intents`），其中的卡片是记录而非工作。 |
 | `orchestrator_profile` | `""` | 拥有分解权的智能体。空 = 回退到活动默认智能体。 |
 | `default_assignee` | `""` | LLM 选择未知智能体时子任务的落地位置。空 = 回退到活动默认智能体。 |
 | `auto_subscribe_on_create` | `true` | 当 `kanban_create` 在持久 gateway/TUI 会话中运行时，终止事件会通过合成状态回合恢复原始 agent。设为 `false` 可让完成保持被动，或要求显式调用 `kanban_notify-subscribe`。此设置独立于 `auto_decompose`。 |

@@ -17,6 +17,7 @@ from typing import Any, Optional
 
 from gateway.kanban_watchers_common import (
     _acquire_singleton_lock,
+    _auto_decompose_skip_boards,
     _kanban_dispatch_allowed,
     _release_singleton_lock,
     _resolve_auto_decompose_settings,
@@ -308,7 +309,10 @@ class GatewayKanbanWatchersMixin:
                     await _to_thread_process_service(dispatcher.refresh_caps, _load_config)
                     # See #49638.
                     if _ad_enabled:
-                        await _to_thread_process_service(dispatcher.auto_decompose_tick, _ad_per_tick)
+                        await _to_thread_process_service(
+                            dispatcher.auto_decompose_tick, _ad_per_tick,
+                            _auto_decompose_skip_boards(_load_config),
+                        )
                     results = await _to_thread_process_service(dispatcher.tick_once)
                     any_spawned = _log_spawn_results(results)
                     ready_pending = await _to_thread_process_service(dispatcher.ready_nonempty)

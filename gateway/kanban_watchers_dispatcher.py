@@ -343,11 +343,16 @@ class _KanbanDispatcher:
                             conn.close()
         return False
 
-    def auto_decompose_tick(self, auto_decompose_per_tick: int) -> int:
+    def auto_decompose_tick(
+        self, auto_decompose_per_tick: int, skip_boards: Optional[frozenset[str]] = None,
+    ) -> int:
         """Auto-decompose up to N triage tasks across all boards into ready workgraphs.
 
         Runs before dispatch fans out; the per-tick cap keeps a bulk triage
-        load from burst-spending the aux LLM. Returns the number decomposed.
+        load from burst-spending the aux LLM. Boards in ``skip_boards`` (from
+        ``kanban.auto_decompose_skip_boards``) are not swept: ``decompose_task``
+        refuses their cards anyway, and only the skip keeps that refusal free.
+        Returns the number decomposed.
         """
         try:
             from hermes_cli import kanban_decompose as _decomp
@@ -362,6 +367,8 @@ class _KanbanDispatcher:
             for slug in self._board_slugs():
                 if attempted >= auto_decompose_per_tick:
                     break
+                if skip_boards and slug in skip_boards:
+                    continue
                 # The decomposer connects with no board kwarg. Pin the board for this context only: an
                 # env pin is process-wide, so for the whole aux-LLM call every gateway turn, kanban tool
                 # and spawned subprocess that names no board would resolve this one instead.

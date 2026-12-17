@@ -96,6 +96,22 @@ def _resolve_auto_decompose_settings(load_config: Callable[[], Any]) -> tuple[bo
     return bool(kcfg.get("auto_decompose", True)), max(per_tick, 1)
 
 
+def _auto_decompose_skip_boards(load_config: Callable[[], Any]) -> frozenset[str]:
+    """``kanban.auto_decompose_skip_boards``, re-read every dispatcher tick (#49638).
+
+    The tick consults it before pinning a board so held desk cards never burn
+    the per-tick budget; ``decompose_task`` refuses a listed board on every
+    surface independently. Normalization is shared with the decomposer so the
+    two reads cannot disagree.
+    """
+    try:
+        cfg = load_config()
+    except Exception:  # health: allow BLE001 -- load_config can raise OSError/YAML/decode mid-write; a torn read stays empty so the decomposer's own guard keeps standing
+        return frozenset()
+    from hermes_cli.kanban_decompose import _skip_boards
+    return _skip_boards(cfg.get("kanban") if isinstance(cfg, dict) else None)
+
+
 def _gc_retention_days() -> int:
     """``kanban.done_sub_retention_days`` (default 30; 0 disables), re-read per sweep; fails safe to 30."""
     try:
